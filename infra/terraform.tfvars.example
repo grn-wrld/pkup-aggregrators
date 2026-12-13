@@ -1,0 +1,4 @@
+api_certificate_arn = "arn:aws:acm:ap-south-1:123456789012:certificate/xxxx"
+web_url             = "https://order.example.com"
+alarm_email         = "ops@example.com"
+environment         = "prod"

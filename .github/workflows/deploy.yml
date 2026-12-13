@@ -1,0 +1,59 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write # OIDC to AWS, no long-lived keys
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+
+      - name: Test backend
+        working-directory: backend
+        run: npm ci && npm run build && npm test
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push API image
+        working-directory: backend
+        run: |
+          IMAGE=${{ secrets.ECR_REPOSITORY_URL }}:${{ github.sha }}
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Deploy API to ECS
+        run: |
+          # Registers a new task definition revision with the new image and rolls it out.
+          TD=$(aws ecs describe-task-definition --task-definition pickup-prod-api --query taskDefinition)
+          NEW=$(echo "$TD" | jq --arg IMG "${{ secrets.ECR_REPOSITORY_URL }}:${{ github.sha }}" \
+            'del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy) | .containerDefinitions[0].image=$IMG')
+          ARN=$(aws ecs register-task-definition --cli-input-json "$NEW" --query taskDefinition.taskDefinitionArn --output text)
+          aws ecs update-service --cluster pickup-prod --service api --task-definition "$ARN"
+          aws ecs wait services-stable --cluster pickup-prod --services api
+
+      - name: Build and publish frontend
+        working-directory: frontend
+        env:
+          VITE_API_URL: ${{ secrets.API_URL }}
+        run: |
+          npm ci && npm run build
+          aws s3 sync dist s3://${{ secrets.WEB_BUCKET }} --delete
+          aws cloudfront create-invalidation --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} --paths "/*"
